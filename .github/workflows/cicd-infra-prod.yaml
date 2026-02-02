@@ -1,0 +1,82 @@
+name: Live-Infra CI - Prod
+on:
+  push:
+    paths:
+    - 'infra/prod/**'
+    - '.github/workflows/cicd-infra-prod.yaml'
+
+concurrency: ${{ github.ref }}
+  
+jobs:
+  build:
+    name: Live Infra Prod
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: write
+    env:
+      TFMODULE: ${{ github.workspace }}
+      WORKDIR-INFRA-PROD: ${{ github.workspace }}/infra/prod
+      tf_version: 1.14.4
+      tg_version: 0.78.4
+      AWS_DEFAULT_REGION: us-east-1   
+    steps:
+      - name: Remove cache terragrunt
+        run: |
+          find . -type d -name ".terragrunt-cache"
+          find . -type d -name ".terragrunt-cache" -prune -exec rm -rf {} \;
+          find . -type f -name ".terraform.lock.hcl" -prune -exec rm -rf {} \;
+      - name: Checkout Git Code
+        uses: actions/checkout@v4
+
+      - name: Add ssh key
+        uses: webfactory/ssh-agent@v0.5.2
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+          
+      - name: Install TFsec
+        run: | 
+             wget https://github.com/aquasecurity/tfsec/releases/download/v1.28.1/tfsec-linux-amd64
+             mv tfsec-linux-amd64 tfsec
+             chmod +x tfsec
+             mv tfsec /usr/local/bin
+             tfsec -v
+
+      - name: Setup Terraform
+        uses: autero1/action-terraform@v0.1.0
+        with:
+          terraform_version: ${{ env.tf_version }}
+        env:
+          ACTIONS_ALLOW_UNSECURE_COMMANDS: 'true'
+
+      - name: Setup Terragrunt
+        uses: autero1/action-terragrunt@v1.0.0
+        with:
+          terragrunt_version: ${{ env.tg_version }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/github-oidc-provider-aws
+          aws-region: us-east-1
+
+      - name: Set up Terraform plugin cache
+        run: |
+          mkdir -p $HOME/.terraform.d/plugin-cache
+          echo 'plugin_cache_dir   = "$HOME/.terraform.d/plugin-cache"' > $HOME/.terraformrc
+
+      - name: Terragrunt init
+        run: terragrunt init
+        working-directory: ${{ env.WORKDIR-INFRA-PROD }}
+        
+      - name: Terragrunt run-all plan
+        run: terragrunt run-all plan --terragrunt-parallelism 6
+        working-directory: ${{ env.WORKDIR-INFRA-PROD }}
+
+      - name: Terragrunt run-all apply (Runs on merge)
+        if: github.ref == 'refs/heads/main'
+        run: terragrunt run-all apply --terragrunt-non-interactive --terragrunt-include-external-dependencies --terragrunt-parallelism 6
+        working-directory: ${{ env.WORKDIR-INFRA-PROD }}
+
+      - name: Run TFsec
+        run: "for line in `find ${{env.WORKDIR-INFRA-PROD }} -maxdepth 2 -type d|grep -Ev '.terragrunt-cache|.terraform'`;do echo 'Module: ' $line; tfsec --soft-fail $line;done"
